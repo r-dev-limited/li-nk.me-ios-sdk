@@ -4,11 +4,10 @@ on:
   push:
     tags:
       - "v*"
-      - "ios-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Git tag to release (e.g., v1.0.0 or ios-v1.0.0)'
+        description: "Git release tag (for example, v0.3.0)"
         required: true
         type: string
 
@@ -19,8 +18,6 @@ jobs:
   release:
     name: Release iOS SDK
     runs-on: macos-14
-    env:
-      COCOAPODS_TRUNK_TOKEN: ${{ secrets.COCOAPODS_TRUNK_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -28,74 +25,38 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Verify tag exists
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          RELEASE_TAG: ${{ github.event.inputs.tag }}
-        shell: bash
-        run: |
-          TAG="$RELEASE_TAG"
-          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag '$TAG' not found. Fetching all tags..."
-            git fetch --tags
-            if ! git rev-parse "$TAG" >/dev/null 2>&1; then
-              echo "Error: Tag '$TAG' does not exist in the repository." >&2
-              echo "Available tags:" >&2
-              git tag -l | head -20 >&2
-              exit 1
-            fi
-          fi
-          git checkout "$TAG"
-
-      - name: Validate tag matches LinkMeKit.podspec
+      - name: Check out release tag
         shell: bash
         env:
           RELEASE_TAG: ${{ github.event.inputs.tag }}
         run: |
+          set -euo pipefail
           if [[ -n "$RELEASE_TAG" ]]; then
             TAG="$RELEASE_TAG"
+            git fetch --tags
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-
-          if [[ "$TAG" == ios-v* ]]; then
-            TAG_VERSION="${TAG#ios-v}"
-          elif [[ "$TAG" == v* ]]; then
-            TAG_VERSION="${TAG#v}"
-          else
-            echo "Tag '${TAG}' must start with 'v' or 'ios-v'." >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag '$TAG' must use vX.Y.Z format." >&2
             exit 1
           fi
+          git rev-parse "$TAG" >/dev/null
+          git checkout "$TAG"
 
-          SPEC_FILE="LinkMeKit.podspec"
+      - name: Validate Swift package manifest
+        run: swift package dump-package
 
-          SPEC_VERSION=$(awk -F'"' '/^[[:space:]]*s\.version/ {print $2; exit}' "$SPEC_FILE")
-
-          echo "Tag version: ${TAG_VERSION}"
-          echo "Podspec version: ${SPEC_VERSION}"
-
-          if [[ "${TAG_VERSION}" != "${SPEC_VERSION}" ]]; then
-            echo "Tag (${TAG_VERSION}) does not match LinkMeKit.podspec version (${SPEC_VERSION})." >&2
-            exit 1
-          fi
-
-      - name: Build Swift Package (validate compilation)
-        shell: bash
-        run: |
-          swift build
+      - name: Build Swift package
+        run: swift build
 
       - name: Validate Swift concurrency
-        shell: bash
-        run: |
-          swift build -Xswiftc -strict-concurrency=complete
+        run: swift build -Xswiftc -strict-concurrency=complete
 
       - name: Swift tests
-        shell: bash
-        run: |
-          swift test
+        run: swift test
 
       - name: Build ExampleApp with Swift Package
-        shell: bash
         run: |
           xcodebuild \
             -project ExampleApp/ExampleApp.xcodeproj \
@@ -104,13 +65,3 @@ jobs:
             -configuration Debug \
             CODE_SIGNING_ALLOWED=NO \
             build
-
-      - name: Pod lib lint
-        shell: bash
-        run: |
-          pod lib lint LinkMeKit.podspec --allow-warnings
-
-      - name: Pod trunk push
-        shell: bash
-        run: |
-          pod trunk push LinkMeKit.podspec --allow-warnings

@@ -9,7 +9,7 @@ import LinkMeKit
  * A helper struct demonstrating how to map LinkMe payloads to various analytics providers.
  *
  * NOTE: This file contains commented-out code for the actual SDK calls.
- * You should uncomment the relevant sections after adding the corresponding dependencies (CocoaPods/SPM).
+ * You should uncomment the relevant sections after adding the corresponding dependencies with Swift Package Manager.
  */
 struct AnalyticsHelper {
     

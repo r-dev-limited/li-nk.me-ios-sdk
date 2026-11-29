@@ -2,7 +2,7 @@
 
 All notable changes to the LinkMe iOS SDK.
 
-## Unreleased
+## 0.3.0 - 2026-11-30
 
 - Expose runtime-discoverable wrapper lifecycle protocol V1 with owner/generation guards, idempotent control replay and scoped read/listener frames. Native Flutter channel integration and coordinated release pins remain pending.
 - Invalidate pending work when advertising consent changes; direct native lifecycle/identity changes withdraw wrapper ownership.
@@ -14,6 +14,7 @@ All notable changes to the LinkMe iOS SDK.
 - Preserve optional `navigationAllowed` and suppress routing callbacks/browser launches when false. Accept campaign-only inferred receipts without exposing a CID or private route.
 
 - Preserve additive claim ID, method, confidence, attribution status, payload contract version, and claim policy version in routing payloads.
+- Removes the CocoaPods podspec and release publication. Swift Package Manager is the only supported distribution method from this release.
 
 ## 0.2.16
 
