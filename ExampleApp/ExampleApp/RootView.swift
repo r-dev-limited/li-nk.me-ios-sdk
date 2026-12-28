@@ -20,7 +20,6 @@ struct RootView: View {
             }
         }
         .onOpenURL { url in
-            print("[RootView] onOpenURL: \(url.absoluteString)")
             _ = LinkMe.shared.handle(url: url)
         }
         .modifier(PathChangeModifier(appState: appState))

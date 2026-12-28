@@ -10,7 +10,6 @@ class AppState: ObservableObject {
     func navigateToPath(_ path: String) {
         let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
         currentPath = cleanPath.isEmpty ? "index" : cleanPath
-        print("[AppState] Navigating to path: \(currentPath)")
     }
 }
 
