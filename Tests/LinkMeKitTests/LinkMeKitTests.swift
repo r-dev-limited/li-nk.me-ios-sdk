@@ -109,8 +109,7 @@ final class LinkMeKitTests: XCTestCase {
         configuration.protocolClasses = [StubURLProtocol.self]
         let client = LinkMe(
             urlSession: URLSession(configuration: configuration),
-            requestTimeout: timeout,
-            pasteboardTokenProvider: { nil }
+            requestTimeout: timeout
         )
         clients.append(client)
         return client
@@ -120,10 +119,53 @@ final class LinkMeKitTests: XCTestCase {
                                       open: (@MainActor (URL) -> Void)? = nil) -> (LinkMe, ControlledTransport) {
         let transport = ControlledTransport()
         transports.append(transport)
-        let client = LinkMe(makeTask: transport.makeTask, openExternalURL: open, deliveryQueue: deliveryQueue,
-                            pasteboardTokenProvider: { nil })
+        let client = LinkMe(makeTask: transport.makeTask, openExternalURL: open, deliveryQueue: deliveryQueue)
         clients.append(client)
         return (client, transport)
+    }
+
+    func testPastedLinksAreExplicitScopedAndNeverFallBack() {
+        let (client, transport) = makeControlledClient()
+        client.configure(config: .init(baseUrl: baseURL, appId: "app", enablePasteboard: true, sendDeviceInfo: false))
+        #if canImport(UIKit)
+        let quiet = expectation(description: "no implicit claim")
+        client.claimDeferredIfAvailable { payload in XCTAssertNil(payload); quiet.fulfill() }
+        wait(for: [quiet], timeout: 1)
+        let unscoped = expectation(description: "reject unscoped claim even if enabled")
+        client.configure(config: .init(baseUrl: baseURL, allowInferredAttribution: true, sendDeviceInfo: false))
+        client.claimDeferredIfAvailable { payload in XCTAssertNil(payload); unscoped.fulfill() }
+        wait(for: [unscoped], timeout: 1)
+        client.configure(config: .init(baseUrl: baseURL, appId: "app", sendDeviceInfo: false))
+        #endif
+        for text in ["", "wrong linkme:cid=abcdef12", "linkme:cid=bad",
+                     "https://li-nk.me.evil.test/?cid=abcdef12", "https://user@li-nk.me/?cid=abcdef12",
+                     "http://li-nk.me/?cid=abcdef12", "https://li-nk.me/?cid=abcdef12&cid=abcdef13",
+                     "https://li-nk.me/?cid=abcdef12%0A", String(repeating: "a", count: 2049)] {
+            let rejected = expectation(description: "invalid text")
+            client.claimPastedLink(text) { payload in XCTAssertNil(payload); rejected.fulfill() }
+            wait(for: [rejected], timeout: 1)
+        }
+        XCTAssertTrue(transport.operations.isEmpty)
+        transport.setOnStart { index, request in
+            XCTAssertEqual(request.url?.absoluteString, "https://edge.example.test/api/deeplink?cid=abcdef12")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-app-id"), "app")
+            transport.reply(index, body: #"{"path":"/welcome"}"#, status: index == 3 ? 404 : 200)
+        }
+        let routed = expectation(description: "only successful claims emitted")
+        routed.expectedFulfillmentCount = 3
+        let unsubscribe = client.addListener { payload in XCTAssertEqual(payload.path, "/welcome"); routed.fulfill() }
+        for (index, text) in [" linkme:cid=abcdef12 ", "https://go.li-nk.me/?cid=abcdef12",
+                              "https://edge.example.test/?cid=abcdef12&extra=discard", "linkme:cid=abcdef12"].enumerated() {
+            let done = expectation(description: "explicit claim result")
+            client.claimPastedLink(text) { payload in
+                XCTAssertEqual(payload?.cid, index == 3 ? nil : "abcdef12")
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 1)
+        }
+        wait(for: [routed], timeout: 1)
+        unsubscribe()
+        XCTAssertEqual(transport.operations.count, 4)
     }
 
     func testConfigure() {
@@ -321,7 +363,7 @@ final class LinkMeKitTests: XCTestCase {
         let (client, transport) = makeControlledClient()
         let started = expectation(description: "first request")
         transport.setOnStart { _, _ in started.fulfill() }
-        client.configure(config: .init(baseUrl: baseURL, sendDeviceInfo: false, requestTimeout: 0.03))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false, requestTimeout: 0.03))
         let timedOut = expectation(description: "deadline completion exactly once")
         timedOut.assertForOverFulfill = true
         client.claimDeferredIfAvailable { payload in
@@ -351,7 +393,7 @@ final class LinkMeKitTests: XCTestCase {
     func testLifecycleChangesCancelPendingClaimsAndIgnoreLateRouting() {
         for change in ["configure", "identity", "dispose", "cancel"] {
             let (client, transport) = makeControlledClient(open: { _ in XCTFail("Old browser launch") })
-            client.configure(config: .init(baseUrl: baseURL, appId: "app-a", sendDeviceInfo: false))
+            client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false))
             let started = expectation(description: "started \(change)")
             transport.setOnStart { _, _ in started.fulfill() }
             let completed = expectation(description: "cancelled \(change)")
@@ -359,7 +401,7 @@ final class LinkMeKitTests: XCTestCase {
             client.claimDeferredIfAvailable { payload in XCTAssertNil(payload); completed.fulfill() }
             wait(for: [started], timeout: 1)
             switch change {
-            case "configure": client.configure(config: .init(baseUrl: baseURL, appId: "app-b", sendDeviceInfo: false))
+            case "configure": client.configure(config: .init(baseUrl: baseURL, appId: "app-b", allowInferredAttribution: true, sendDeviceInfo: false))
             case "identity": client.setUserId("new-user")
             case "dispose": client.dispose()
             default: client.cancelPendingRequests()
@@ -376,7 +418,7 @@ final class LinkMeKitTests: XCTestCase {
     func testResponseAlreadyQueuedForDeliveryCannotCrossAppConfiguration() {
         let delivery = DispatchQueue(label: "test.held.delivery")
         let (client, transport) = makeControlledClient(deliveryQueue: delivery)
-        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false))
         let started = expectation(description: "request started")
         transport.setOnStart { _, _ in started.fulfill() }
         let completed = expectation(description: "stale delivery settled")
@@ -384,7 +426,7 @@ final class LinkMeKitTests: XCTestCase {
         wait(for: [started], timeout: 1)
         delivery.suspend()
         transport.reply(0, body: #"{"path":"/old-app"}"#)
-        client.configure(config: .init(baseUrl: baseURL, appId: "app-b", sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-b", allowInferredAttribution: true, sendDeviceInfo: false))
         delivery.resume()
         wait(for: [completed], timeout: 1)
         XCTAssertEqual(transport.operations[0].task.cancelCount, 0, "HTTP finished before reconfigure; delivery still needs a lifecycle guard")
@@ -392,7 +434,7 @@ final class LinkMeKitTests: XCTestCase {
 
     func testScheduledBrowserLaunchIsCancelledByReconfiguration() {
         let (client, transport) = makeControlledClient(open: { _ in XCTFail("Stale scheduled browser launch") })
-        client.configure(config: .init(baseUrl: baseURL, sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false))
         let started = expectation(description: "request started")
         transport.setOnStart { _, _ in started.fulfill() }
         let responseProcessed = DispatchSemaphore(value: 0)
@@ -402,7 +444,7 @@ final class LinkMeKitTests: XCTestCase {
         // Hold main until the SDK has queued the browser operation, then revoke
         // its generation before main can perform that operation.
         XCTAssertEqual(responseProcessed.wait(timeout: .now() + 1), .success)
-        client.configure(config: .init(baseUrl: baseURL, appId: "app-b", sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-b", allowInferredAttribution: true, sendDeviceInfo: false))
         let drained = expectation(description: "main launch queue drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [drained], timeout: 1)
@@ -416,7 +458,7 @@ final class LinkMeKitTests: XCTestCase {
             XCTAssertEqual(url.absoluteString, "https://browser.example/landing?utm_source=mail")
             opened.fulfill()
         })
-        client.configure(config: .init(baseUrl: baseURL, sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false))
         let remove = client.addListener { _ in XCTFail("Forced web routed to app") }
         defer { remove() }
         transport.setOnStart { index, _ in
@@ -431,13 +473,13 @@ final class LinkMeKitTests: XCTestCase {
 
     func testAppSwitchResetsInitialPayloadIdentityAndTrackingScope() {
         let (client, transport) = makeControlledClient()
-        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", appKey: "key-a", sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", appKey: "key-a", allowInferredAttribution: true, sendDeviceInfo: false))
         client.setUserId("user-a")
         transport.setOnStart { index, _ in transport.reply(index, body: #"{"path":"/old","cid":"old-cid","linkId":"old-link"}"#) }
         let first = expectation(description: "old claim")
         client.claimDeferredIfAvailable { payload in XCTAssertEqual(payload?.cid, "old-cid"); first.fulfill() }
         wait(for: [first], timeout: 1)
-        client.configure(config: .init(baseUrl: baseURL, appId: "app-b", appKey: "key-b", sendDeviceInfo: false, requestTimeout: 2))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-b", appKey: "key-b", allowInferredAttribution: true, sendDeviceInfo: false, requestTimeout: 2))
         let initial = expectation(description: "new initial state")
         client.getInitialLink { payload in XCTAssertNil(payload); initial.fulfill() }
         wait(for: [initial], timeout: 1)
@@ -461,12 +503,12 @@ final class LinkMeKitTests: XCTestCase {
     func testReentrantLifecycleChangeStopsLaterListenersAndOldCompletion() {
         for change in ["configure", "identity", "dispose", "cancel"] {
             let (client, transport) = makeControlledClient()
-            client.configure(config: .init(baseUrl: baseURL, appId: "app-a", sendDeviceInfo: false))
+            client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false))
             transport.setOnStart { index, _ in transport.reply(index, body: #"{"path":"/route"}"#) }
             let first = expectation(description: "first listener \(change)")
             let removeFirst = client.addListener { _ in
                 switch change {
-                case "configure": client.configure(config: .init(baseUrl: self.baseURL, appId: "app-b", sendDeviceInfo: false))
+                case "configure": client.configure(config: .init(baseUrl: self.baseURL, appId: "app-b", allowInferredAttribution: true, sendDeviceInfo: false))
                 case "identity": client.setUserId("new-user")
                 case "dispose": client.dispose()
                 default: client.cancelPendingRequests()
@@ -490,7 +532,7 @@ final class LinkMeKitTests: XCTestCase {
         }
         let delivered = expectation(description: "cold URL delivery")
         let remove = client.addListener { payload in XCTAssertEqual(payload.path, "/cold"); delivered.fulfill() }
-        client.configure(config: .init(baseUrl: baseURL, sendDeviceInfo: false))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false))
         wait(for: [delivered], timeout: 1)
         remove()
         let removeLater = client.addListener { _ in XCTFail("Unexpected listener replay") }
@@ -509,7 +551,7 @@ final class LinkMeKitTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"path":"#.utf8))
         }
         let client = makeClient()
-        client.configure(config: .init(baseUrl: baseURL, sendDeviceInfo: false, requestTimeout: 0.05))
+        client.configure(config: .init(baseUrl: baseURL, appId: "app-a", allowInferredAttribution: true, sendDeviceInfo: false, requestTimeout: 0.05))
         let completed = expectation(description: "stalled body settled once")
         completed.assertForOverFulfill = true
         client.claimDeferredIfAvailable { payload in XCTAssertNil(payload); completed.fulfill() }
@@ -579,7 +621,7 @@ final class LinkMeKitTests: XCTestCase {
                                extra: [String: Any] = [:]) -> NSDictionary {
         var args: [String: Any] = ["contractVersion": 1, "ownerId": owner, "clientGeneration": generation, "action": action]
         if action == "configure" {
-            args.merge(["baseUrl": baseURL.absoluteString, "appId": "app-a", "appKey": "key-a", "sendDeviceInfo": false,
+            args.merge(["baseUrl": baseURL.absoluteString, "appId": "app-a", "appKey": "key-a", "allowInferredAttribution": true, "sendDeviceInfo": false,
                         "includeVendorId": false, "requestTimeoutMs": 750]) { _, new in new }
         }
         args.merge(extra) { _, new in new }
@@ -746,5 +788,273 @@ final class LinkMeKitTests: XCTestCase {
             data.append(buffer, count: count)
         }
         return data.isEmpty ? nil : data
+    }
+}
+
+extension LinkMeKitTests {
+    func testNativeInstallEntryPointsAreVisibleToBothWrappers() throws {
+        let owner = try XCTUnwrap(NSClassFromString("LinkMeInstall") as? NSObject.Type)
+        XCTAssertTrue(owner === LinkMeInstall.self)
+        // React Native calls class methods. Flutter probes the configured instance.
+        for name in ["configureInstall:", "attachInstall:"] {
+            let selector = NSSelectorFromString(name)
+            XCTAssertTrue(owner.responds(to: selector), name)
+        }
+        for name in ["configureInstall:", "recoverInstallReference:"] {
+            let selector = NSSelectorFromString(name)
+            let core = LinkMe.shared as NSObject
+            guard core.responds(to: selector) else { return XCTFail(name) }
+            let invalid = core.perform(selector, with: NSDictionary())?.takeUnretainedValue()
+            XCTAssertEqual((invalid as? NSNumber)?.boolValue, false)
+        }
+    }
+
+    func testConsentCannotBackfillAcrossLaunchesAndWithdrawalPurgesPendingEvidence() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let queue = DispatchQueue(label: "test.install.marker")
+        func owner() -> LinkMeInstall { LinkMeInstall(directory: directory, session: session, queue: queue) }
+        func set(_ subject: LinkMeInstall, _ consent: String, app: String = "app") {
+            subject.configure(baseURL: baseURL, appID: app, ingestionKey: "fixture", consent: consent,
+                              lifecycle: "fresh", identifier: "test.app")
+            queue.sync {}
+        }
+        func verifyMarkers(_ count: Int) throws {
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            XCTAssertEqual(files.count, count)
+            for file in files {
+                let record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+                XCTAssertNil(record["installation"])
+                XCTAssertNil(record["opened"])
+                XCTAssertEqual((record["pending"] as? [Any])?.count, 0)
+            }
+        }
+
+        StubURLProtocol.onStart = { _ in XCTFail("Attempted retroactive upload") }
+        let first = owner()
+        set(first, "unknown")
+        first.attach(UUID().uuidString, appID: "app")
+        queue.sync {}
+        try verifyMarkers(1)
+        let next = owner()
+        set(next, "granted")
+        try verifyMarkers(1)
+
+        let started = expectation(description: "explicitly consented upload")
+        let stopped = expectation(description: "withdrawal cancels in-flight work")
+        StubURLProtocol.onStart = { _ in started.fulfill() }
+        StubURLProtocol.onStop = { _ in stopped.fulfill() }
+        StubURLProtocol.stallBody = true
+        StubURLProtocol.handler = { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 202, httpVersion: nil, headerFields: nil)!, nil)
+        }
+        set(next, "granted", app: "second")
+        wait(for: [started], timeout: 3)
+        next.attach(UUID().uuidString, appID: "second")
+        set(next, "denied", app: "second")
+        wait(for: [stopped], timeout: 3)
+        try verifyMarkers(2)
+        set(owner(), "granted", app: "second")
+        try verifyMarkers(2)
+    }
+
+    func testOfflineRetryAfterRestartPreservesIdentityAndRespectsServerBackoff() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let queue = DispatchQueue(label: "test.install.retry")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var first: LinkMeInstall? = LinkMeInstall(directory: directory, session: session, queue: queue, clock: { now })
+        let limited = expectation(description: "rate limited")
+        let retried = expectation(description: "same immutable first open")
+        var original: NSDictionary?
+        StubURLProtocol.handler = { request in
+            let data = Self.bodyData(request) ?? Data()
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? NSDictionary
+            XCTAssertNotNil(json)
+            if let original {
+                XCTAssertEqual(original, json)
+                retried.fulfill()
+                return (HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil, headerFields: nil)!, nil)
+            }
+            original = json
+            limited.fulfill()
+            return (HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil,
+                                    headerFields: ["Retry-After": "60"])!, nil)
+        }
+        first?.configure(baseURL: baseURL, appID: "app", ingestionKey: "fixture", consent: "granted",
+                         lifecycle: "fresh", identifier: "test.app")
+        wait(for: [limited], timeout: 3)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: nil).first)
+        let checkpoint = expectation(for: NSPredicate { _, _ in
+            guard let bytes = try? Data(contentsOf: file),
+                  let record = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return false }
+            return record["next"] as? Double == now.timeIntervalSinceReferenceDate + 60
+        }, evaluatedWith: nil)
+        wait(for: [checkpoint], timeout: 3)
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("fixture"))
+        first = nil
+        let restarted = LinkMeInstall(directory: directory, session: session, queue: queue,
+                                      clock: { now.addingTimeInterval(61) })
+        restarted.configure(baseURL: baseURL, appID: "app", ingestionKey: "rotated", consent: "granted",
+                            lifecycle: "returning", identifier: "test.app")
+        wait(for: [retried], timeout: 3)
+        restarted.stop()
+        queue.sync {}
+    }
+
+    func testColdRecoveryBeforeConfigurationIsOnlyHeldForTheSameAppAndLaunch() throws {
+        for sameApp in [true, false] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at:dir) }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let queue = DispatchQueue(label: "test.install.cold")
+            let owner = LinkMeInstall(directory:dir,session:URLSession(configuration:configuration),queue:queue)
+            let receipt = UUID().uuidString
+            for _ in 0..<2 { owner.attach(receipt, appID: sameApp ? "app" : "other") }
+            queue.sync {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath:dir.path))
+            owner.configure(baseURL:baseURL,appID:"app",ingestionKey:nil,consent:"unknown",
+                            lifecycle:"fresh",basis:"marker",identifier:"test.app")
+            queue.sync {}
+            let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil).first)
+            XCTAssertFalse(try String(contentsOf:file,encoding:.utf8).contains(receipt))
+            StubURLProtocol.stallBody = true
+            StubURLProtocol.handler = { request in
+                (HTTPURLResponse(url:request.url!,statusCode:202,httpVersion:nil,headerFields:nil)!,nil)
+            }
+            owner.configure(baseURL:baseURL,appID:"app",ingestionKey:"test",consent:"granted",identifier:"test.app")
+            queue.sync {}
+            let data = try XCTUnwrap(JSONSerialization.jsonObject(with:Data(contentsOf:file)) as? [String:Any])
+            XCTAssertEqual(data["lifecycle"] as? String, "fresh")
+            XCTAssertEqual(data["basis"] as? String, "marker")
+            let pending = try XCTUnwrap(data["pending"] as? [[String:Any]])
+            XCTAssertEqual(pending.compactMap { $0["receipt"] as? String },sameApp ? [receipt] : [])
+            owner.stop()
+            queue.sync {}
+        }
+    }
+
+    func testConsentAndEvidenceShareOneInstallation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let owner = LinkMeInstall(directory:dir,session:URLSession(configuration:configuration))
+        let sent = expectation(description:"exactly one first open followed by evidence")
+        sent.expectedFulfillmentCount = 2
+        let receipt = UUID().uuidString
+        var id: String?
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path,"/api/install-attribution/v1")
+            var body = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var bytes = [UInt8](repeating:0,count:4096)
+                let n = stream.read(&bytes,maxLength:4096)
+                if n > 0 { body.append(contentsOf:bytes.prefix(n)) }
+            }
+            let json = (try? JSONSerialization.jsonObject(with:body)) as? [String:Any]
+            XCTAssertNotNil(json?["installationId"])
+            if let id {
+                XCTAssertEqual(json?["installationId"] as? String,id)
+                XCTAssertEqual(json?["receipt"] as? String,receipt)
+            } else {
+                id = json?["installationId"] as? String
+                XCTAssertEqual(json?["lifecycle"] as? String,"fresh")
+                XCTAssertEqual(json?["kind"] as? String,"first_open")
+            }
+            sent.fulfill()
+            return (HTTPURLResponse(url:request.url!,statusCode:202,httpVersion:nil,headerFields:nil)!,nil)
+        }
+        for consent in ["unknown","granted","granted"] {
+            owner.configure(baseURL:baseURL,appID:"app",ingestionKey:"test",consent:consent,lifecycle:"fresh",identifier:"test.app")
+        }
+        owner.attach(receipt,appID:"app")
+        wait(for:[sent],timeout:3)
+    }
+
+    func testAccountRecoveryDoesNotCrossLogoutOrExposeTheLastInviteToAnotherUser() {
+        let (client, transport) = makeControlledClient()
+        client.configure(config: .init(baseUrl: baseURL, appId: "app", sendDeviceInfo: false))
+        client.setUserId("one")
+        let received = expectation(description: "initial recovery")
+        let reply = #"{"receipt":"cc7155dc-204c-4550-86a4-b68bc99f7aad","payload":{"path":"/invite"}}"#
+        transport.setOnStart { index, _ in if index == 0 { transport.reply(index, body: reply) } }
+        client.recoverInstall(method: "account", reference: String(repeating: "a", count: 48)) {
+            XCTAssertEqual($0?.path, "/invite")
+            received.fulfill()
+        }
+        wait(for: [received], timeout: 2)
+        let cancelled = expectation(description: "in flight at logout")
+        let pending = String(repeating: "b", count: 48)
+        client.recoverInstall(method: "account", reference: pending) { payload in
+            XCTAssertNil(payload)
+            cancelled.fulfill()
+        }
+        client.setUserId(nil)
+        client.setUserId("two")
+        transport.reply(1, body: reply)
+        let cleared = expectation(description: "no private initial payload")
+        client.getInitialLink { payload in XCTAssertNil(payload); cleared.fulfill() }
+        let blocked = expectation(description: "no stale retry")
+        client.recoverInstall(method: "account", reference: pending) { payload in
+            XCTAssertNil(payload)
+            blocked.fulfill()
+        }
+        wait(for: [cancelled, cleared, blocked], timeout: 2)
+        XCTAssertEqual(transport.operations.count, 2)
+    }
+
+    func testOnlyConfirmedAccountRecoveryReportsCrossDevice() {
+        let (client, transport) = makeControlledClient()
+        client.configure(config: .init(baseUrl: baseURL, appId: "app", sendDeviceInfo: false))
+        let finished = expectation(description: "account and browser")
+        finished.expectedFulfillmentCount = 2
+        transport.setOnStart { index, request in
+            let data = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+            XCTAssertNotNil(data)
+            if data?["method"] as? String == "account" {
+                XCTAssertEqual(data?["crossDevice"] as? Bool, true)
+            } else {
+                XCTAssertNil(data?["crossDevice"])
+            }
+            transport.reply(index, body: #"{"receipt":"cc7155dc-204c-4550-86a4-b68bc99f7aad","payload":{"path":"/invite"}}"#)
+        }
+        for (method, symbol) in [("account", "a"), ("browser", "b")] {
+            client.recoverInstall(method: method, reference: String(repeating: symbol, count: 48), crossDevice: true) { payload in
+                XCTAssertEqual(payload?.path, "/invite")
+                finished.fulfill()
+            }
+        }
+        wait(for: [finished], timeout: 3)
+    }
+
+    func testNewCodeUsesOnlyExplicitHandoffAndSuppressesDuplicate() {
+        let (client,transport) = makeControlledClient()
+        client.configure(config:.init(baseUrl:baseURL,appId:"app",sendDeviceInfo:false))
+        let route = expectation(description:"one route")
+        let code = "linkme:cid="+String(repeating:"a",count:40)
+        transport.setOnStart { index,request in
+            XCTAssertEqual(request.url?.path,"/api/install-handoff/v1")
+            transport.reply(index,body:#"{"receipt":"cc7155dc-204c-4550-86a4-b68bc99f7aad","payload":{"path":"/invite"}}"#)
+        }
+        client.claimPastedLink(code) { payload in
+            XCTAssertEqual(payload?.path,"/invite")
+            client.claimPastedLink(code) { second in
+                XCTAssertNil(second)
+                route.fulfill()
+            }
+        }
+        wait(for:[route],timeout:3)
+        XCTAssertEqual(transport.operations.count,1)
     }
 }

@@ -23,7 +23,7 @@ Deep linking, deferred deep linking, and attribution for iOS apps.
 
 1. In Xcode: **File > Add Packages...**
 2. Enter `https://github.com/r-dev-limited/li-nk.me-ios-sdk`
-3. Select `v0.3.0` or a later version tag and add `LinkMeKit` to your app target. The package manifest is at the repository root.
+3. Select `v0.4.0` or a later version tag and add `LinkMeKit` to your app target. The package manifest is at the repository root.
 
 Swift Package Manager is the only supported distribution method for LinkMeKit from `v0.3.0` onward.
 
@@ -63,10 +63,10 @@ struct MyApp: App {
       baseUrl: URL(string: "https://li-nk.me")!,
       appId: "your_app_id",
       appKey: "your_app_key",
-      sendDeviceInfo: true,
-      includeVendorId: true,
+      sendDeviceInfo: false,
+      includeVendorId: false,
       includeAdvertisingId: false,
-      debug: true
+      debug: false
     ))
   }
 
@@ -82,6 +82,7 @@ struct MyApp: App {
 
 ```swift
 struct ContentView: View {
+  @State private var unsubscribe: (() -> Void)?
   @State private var message = "Waiting for link..."
 
   var body: some View {
@@ -94,34 +95,39 @@ struct ContentView: View {
         // Cold-start link
         LinkMe.shared.getInitialLink { initial in
           if let initial {
-            message = "Opened via \(initial.path)"
-          } else {
-            // Deferred deep link (first install)
-            LinkMe.shared.claimDeferredIfAvailable { deferred in
-              if let deferred {
-                message = "Deferred: \(deferred.path)"
-              }
-            }
+            DispatchQueue.main.async { message = "Opened via \(initial.path)" }
           }
         }
 
         // Live links while app is running
-        let _ = LinkMe.shared.addListener { payload in
-          message = "Link: \(payload.path)"
+        unsubscribe?()
+        unsubscribe = LinkMe.shared.addListener { payload in
+          DispatchQueue.main.async { message = "Link: \(payload.path)" }
         }
       }
+      .onDisappear { unsubscribe?(); unsubscribe = nil }
   }
 }
 ```
 
 ## Deferred deep linking
 
-The SDK supports two strategies for first-install attribution:
+Prefer Universal Links. For a new install, reopen the original reusable link or use a verified account to recover an invite. Skip startup and foreground calls to `claimDeferredIfAvailable` on iOS. Earlier versions can inspect the clipboard even when the Portal setting is off.
 
-1. **Pasteboard** (deterministic) — reads a `cid` token written by the LinkMe Edge interstitial before the App Store redirect. Enable **Pasteboard for Deferred Links** in App Settings.
-2. **Fingerprint** (probabilistic fallback) — calls `/api/deferred/claim` when pasteboard is unavailable.
+**Migration from 0.3.0** The SDK no longer reads or clears the clipboard. `enablePasteboard` is ignored. Configure an app ID, register one listener for routing and offer the following control on the invite screen. Keep the Portal copy page off until compatible builds are installed.
 
-Both are handled automatically by `claimDeferredIfAvailable()`.
+```swift
+if #available(iOS 16.0, *) {
+  PasteButton(payloadType: String.self) { items in
+    guard let text = items.first else { return }
+    LinkMe.shared.claimPastedLink(text) { _ in
+      // The listener handles successful navigation.
+    }
+  }
+}
+```
+
+For earlier iOS releases accept a submitted text field. Never query the general pasteboard. A missing or invalid code returns nil without fallback. `allowInferredAttribution` defaults to false on iOS. Keep it off for routing.
 
 ## API reference
 
@@ -132,7 +138,7 @@ Both are handled automatically by `claimDeferredIfAvailable()`.
 | `handle(url:)` | Forward custom scheme URLs |
 | `getInitialLink(completion:)` | Get the payload that opened the app |
 | `addListener(_:)` | Subscribe to link events (returns unsubscribe closure) |
-| `claimDeferredIfAvailable(completion:)` | Claim deferred deep link on first install |
+| `claimDeferredIfAvailable(completion:)` | Skip on iOS for routine link routing |
 | `track(event:properties:)` | Send analytics events |
 | `setUserId(_:)` | Associate a user ID; pass `nil` to clear it |
 | `setAdvertisingConsent(_:)` | Toggle advertising identifier usage |
@@ -146,7 +152,13 @@ The `ExampleApp/` directory contains a runnable SwiftUI sample. Update `ExampleA
 
 Apache-2.0
 
-## Claim metadata (unreleased)
+## Install attribution
+
+Call `LinkMeInstall.shared.configure(baseURL: edge, appID: appID, ingestionKey: analyticsKey, environment: environmentID, consent: consent, lifecycle: classification)` alongside normal setup and when consent changes. Use an app ingestion key. Classify an existing installation as `unknown` unless onboarding establishes its lifecycle. Only granted analytics consent allows uploads.
+
+Configure measurement before forwarding URLs when possible. If an invite completes first during cold start, the SDK temporarily holds the receipt in memory for the same app and launch. Unknown consent writes only a marker for a new installation. Pass the launch classification on the first configuration, even while consent is pending. Forward tapped Universal Links and Safari returns to the usual handler. For an invite saved before store departure, call `LinkMe.shared.recoverInstall(method: "account", reference: reference, crossDevice: confirmedCrossDevice) { _ in }` after your own backend verifies sign-in. Use one navigation listener. Never inspect the pasteboard. A Home Screen launch without evidence stays unmatched.
+
+## Claim metadata
 
 Updated Edge claims can include `claimId`, `claimMethod`, `matchConfidence`,
 `attributionStatus`, `contractVersion`, and `claimPolicyVersion`. These optional
@@ -155,14 +167,13 @@ heuristic attribution, not a verified install or authenticated identity.
 Replaying a CID returns its saved outcome; `duplicate` is a deprecated legacy
 projection and must not suppress a new link navigation based on shared IP/UA.
 
-Supply your app ID for deferred matching. New apps have fingerprint fallback
-disabled; enable inferred attribution explicitly in app settings if appropriate.
-Enabled matching requires a unique exact IP/UA candidate within 30 minutes.
+Supply your app ID for explicit claims. The install-attribution migration
+disables network inference for all apps. Treat historical estimates separately.
 Explicit CID and Play referrer claims use the deterministic 72-hour token window,
 subject to link expiry and current app/link/domain policy.
 
 
-Fingerprint matches return campaign/claim metadata with `navigationAllowed: false`.
+Earlier Edge versions may return inferred campaign/claim metadata with `navigationAllowed: false`.
 They withhold the CID, link ID, path, custom data, query parameters and destination
 URLs. The SDK suppresses app-routing callbacks and automatic browser launches for
 these responses. Web callers can inspect returned metadata explicitly; native
@@ -192,7 +203,7 @@ on retry; a successful receipt is 202, changed content is 409. The route require
 `can_ingest`, bounds the body to 32 KiB, and rate-limits by app. Claim events are
 server-owned. This SDK has not yet adopted the versioned sender/queue contract.
 
-## Request lifecycle (unreleased)
+## Request lifecycle
 
 `LinkMe.Config` accepts `requestTimeout` in seconds. The default is 15 seconds for
 the entire HTTP operation, including response-body reception. A positive finite
@@ -208,7 +219,7 @@ clears configuration, pending URLs and listeners. No automatic retry is added;
 cancelling a caller cannot retract a mutation already accepted by Edge.
 
 Listeners and payload completions run on the SDK's serial background delivery
-queue. Browser opening, UIKit device metadata and clipboard access run on main with a current
+queue. Browser opening and UIKit device metadata run on main with a current
 lifecycle check. Listeners are called in subscription order, persist through
 reconfigure and do not replay automatically. `getInitialLink` explicitly reads the
 current saved payload. A reentrant lifecycle change stops later listeners and

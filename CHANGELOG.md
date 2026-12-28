@@ -2,6 +2,12 @@
 
 All notable changes to the LinkMe iOS SDK.
 
+## 0.4.0 - 2026-12-28
+
+- Remove automatic clipboard access. Submit user-provided invite text with `claimPastedLink(_:completion:)`. No clipboard module or tracking prompt is required.
+- Recover scoped Safari returns and verified account invitations. Use the native first-open owner for consent, retries and deduplication. Measurement requires a compatible Edge deployment and is opt-in.
+- Preserve the routing API and the Swift Package Manager distribution.
+
 ## 0.3.0 - 2026-11-30
 
 - Expose runtime-discoverable wrapper lifecycle protocol V1 with owner/generation guards, idempotent control replay and scoped read/listener frames. Native Flutter channel integration and coordinated release pins remain pending.

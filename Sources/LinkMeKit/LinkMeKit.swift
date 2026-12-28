@@ -85,19 +85,16 @@ public final class LinkMe: NSObject, @unchecked Sendable {
   private let transport: RequestScope
   private let defaultRequestTimeout: TimeInterval
   private let openExternalURL: @MainActor (URL) -> Void
-  private let pasteboardTokenProvider: (() -> String?)?
 
   internal init(
     urlSession: URLSession = .shared,
     requestTimeout: TimeInterval = 15,
     makeTask: RequestTaskFactory? = nil,
     openExternalURL: (@MainActor (URL) -> Void)? = nil,
-    deliveryQueue: DispatchQueue = DispatchQueue(label: "me.link.linkmekit"),
-    pasteboardTokenProvider: (() -> String?)? = nil
+    deliveryQueue: DispatchQueue = DispatchQueue(label: "me.link.linkmekit")
   ) {
     self.transport = RequestScope(urlSession: urlSession, makeTask: makeTask)
     self.queue = deliveryQueue
-    self.pasteboardTokenProvider = pasteboardTokenProvider
     self.defaultRequestTimeout = requestTimeout
     self.openExternalURL = openExternalURL ?? { target in
       #if canImport(UIKit)
@@ -113,10 +110,11 @@ public final class LinkMe: NSObject, @unchecked Sendable {
     public let baseUrl: URL
     public let appId: String?
     public let appKey: String?
-    /// @deprecated Pasteboard is now controlled from the Portal (App Settings → iOS).
-    /// The SDK automatically checks pasteboard in claimDeferredIfAvailable(). This parameter is ignored.
-    @available(*, deprecated, message: "Pasteboard is now controlled from the Portal. This parameter is ignored.")
+    /// Retained for source compatibility. The SDK never reads the system clipboard.
+    @available(*, deprecated, message: "Pass user-selected text to claimPastedLink(_:completion:) instead.")
     public let enablePasteboard: Bool
+    /// On iOS, the legacy no-argument claim is disabled unless explicitly requested.
+    public let allowInferredAttribution: Bool
     public let sendDeviceInfo: Bool
     public let includeVendorId: Bool
     public let includeAdvertisingId: Bool
@@ -128,6 +126,7 @@ public final class LinkMe: NSObject, @unchecked Sendable {
       appId: String? = nil,
       appKey: String? = nil,
       enablePasteboard: Bool = false,
+      allowInferredAttribution: Bool = false,
       sendDeviceInfo: Bool = true,
       includeVendorId: Bool = true,
       includeAdvertisingId: Bool = false,
@@ -138,6 +137,7 @@ public final class LinkMe: NSObject, @unchecked Sendable {
       self.appId = appId
       self.appKey = appKey
       self.enablePasteboard = enablePasteboard
+      self.allowInferredAttribution = allowInferredAttribution
       self.sendDeviceInfo = sendDeviceInfo
       self.includeVendorId = includeVendorId
       self.includeAdvertisingId = includeAdvertisingId
@@ -212,6 +212,7 @@ public final class LinkMe: NSObject, @unchecked Sendable {
 
   private func invalidateCurrentWork() {
     generation &+= 1
+    recovering.removeAll()
     transport.cancelAll()
   }
 
@@ -222,6 +223,7 @@ public final class LinkMe: NSObject, @unchecked Sendable {
   public func dispose() {
     withState {
       invalidateCurrentWork()
+      clearAccountRecovery()
       config = nil
       isReady = false
       lastPayload = nil
@@ -238,9 +240,16 @@ public final class LinkMe: NSObject, @unchecked Sendable {
   public func configure(config: Config) {
     withState {
       let hadConfiguration = self.config != nil
+      if userId != nil { clearAccountRecovery() }
       invalidateCurrentWork()
       resetLifecycleOwner()
       if hadConfiguration { pendingURLs.removeAll() }
+      if let old = self.config, old.appId != config.appId || old.baseUrl != config.baseUrl {
+        LinkMeInstall.shared.stop()
+        pendingAccounts.removeAll()
+        redemptionIDs.removeAll()
+        delivered.removeAll()
+      }
       self.config = config
       self.lastPayload = nil
       self.userId = nil
@@ -252,9 +261,6 @@ public final class LinkMe: NSObject, @unchecked Sendable {
         self.withState {
           guard self.isCurrent(expected) else { return }
           self.drainPending()
-          #if canImport(UIKit)
-            if config.enablePasteboard { self.tryReadPasteboardToken() }
-          #endif
         }
       }
     }
@@ -320,39 +326,49 @@ public final class LinkMe: NSObject, @unchecked Sendable {
 
   // First release: no deprecated aliases.
 
-  public func claimDeferredIfAvailable(completion: @escaping (LinkPayload?) -> Void) {
-    let callback = CallbackBox(completion)
-    withState {
-      let expected = generation
-      #if canImport(UIKit)
-        // UIKit clipboard access belongs on main, with a lifecycle check at
-        // the point of the read. No stale configuration may trigger the read.
-        DispatchQueue.main.async { [weak self] in
-          guard let self else { callback.call(nil); return }
-          self.withState {
-            guard self.isCurrent(expected) else { self.complete(callback, payload: nil); return }
-            let cid = self.pasteboardTokenProvider.map { $0() } ?? self.readPasteboardCid()
-            if let cid {
-              self.resolveCidWithCompletion(cid, clearPasteboard: true, completion: callback.call)
-            } else {
-              self.claimViaFingerprint(completion: callback.call)
-            }
-          }
-        }
-      #else
-        queue.async { [weak self] in
-          guard let self else { callback.call(nil); return }
-          self.withState {
-            guard self.isCurrent(expected) else { callback.call(nil); return }
-            self.claimViaFingerprint(completion: callback.call)
-          }
-        }
-      #endif
-    }
+  /// Resolve only the value the user supplied via PasteButton, UIPasteControl or a text field.
+  /// No clipboard access, clearing or inference occurs, even when the token is invalid or expired.
+  public func claimPastedLink(_ text: String, completion: @escaping (LinkPayload?) -> Void) {
+    claim(pastedText: text, completion: completion)
   }
 
-  private func complete(_ callback: CallbackBox<LinkPayload?>, payload: LinkPayload?) {
-    queue.async { callback.call(payload) }
+  /// Request legacy inferred attribution. Disabled by default on iOS.
+  public func claimDeferredIfAvailable(completion: @escaping (LinkPayload?) -> Void) {
+    claim(pastedText: nil, completion: completion)
+  }
+
+  private func claim(pastedText: String?, completion: @escaping (LinkPayload?) -> Void) {
+    let callback = CallbackBox(completion)
+    let expected = withState { generation }
+    // Device metadata on UIKit requires main. Recheck the generation after the hop.
+    #if canImport(UIKit)
+      let workQueue = DispatchQueue.main
+    #else
+      let workQueue = queue
+    #endif
+    let delivery = queue
+    workQueue.async { [weak self] in
+      let miss = { delivery.async { callback.call(nil) } }
+      guard let self else { miss(); return }
+      self.withState {
+        guard self.isCurrent(expected), let cfg = self.config else { miss(); return }
+        if let pastedText {
+          guard let cid = Self.pastedCid(pastedText, baseUrl: cfg.baseUrl),
+                cfg.appId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+          else { miss(); return }
+          if cid.count == 40 {
+            self.recoverInstall(method:"code",reference:cid,completion:callback.call)
+          } else { self.resolveCidWithCompletion(cid, completion: callback.call) }
+        } else {
+          #if canImport(UIKit)
+            guard cfg.allowInferredAttribution,
+                  cfg.appId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            else { miss(); return }
+          #endif
+          self.claimViaFingerprint(completion: callback.call)
+        }
+      }
+    }
   }
 
   private func perform(_ request: URLRequest, generation expected: UInt64,
@@ -376,7 +392,7 @@ public final class LinkMe: NSObject, @unchecked Sendable {
   }
 
   private func requestPayload(_ request: URLRequest, cid: String? = nil,
-                              fallbackURL: URL? = nil, clearPasteboard: Bool = false,
+                              fallbackURL: URL? = nil,
                               completion: @escaping (LinkPayload?) -> Void) {
     let expected = generation
     let callback = CallbackBox(completion)
@@ -392,16 +408,6 @@ public final class LinkMe: NSObject, @unchecked Sendable {
         payload = self.buildBasicUniversalPayload(url: fallbackURL)
       }
       guard let payload, self.isCurrent(expected) else { callback.call(nil); return }
-      #if canImport(UIKit)
-        if clearPasteboard, let cid, payload.navigationAllowed != false {
-          DispatchQueue.main.async { [weak self] in
-            self?.withState {
-              guard let self, self.isCurrent(expected) else { return }
-              self.clearPasteboardCidIfPresent(cid)
-            }
-          }
-        }
-      #endif
       if self.handleForcedWebRedirect(payload, generation: expected) { callback.call(nil); return }
       self.emit(payload: payload, generation: expected)
       callback.call(self.isCurrent(expected) ? payload : nil)
@@ -421,7 +427,7 @@ public final class LinkMe: NSObject, @unchecked Sendable {
     requestPayload(request, completion: completion)
   }
 
-  private func resolveCidWithCompletion(_ cid: String, clearPasteboard: Bool = false,
+  private func resolveCidWithCompletion(_ cid: String,
                                         completion: @escaping (LinkPayload?) -> Void) {
     guard let cfg = config else { completion(nil); return }
     var components = URLComponents(url: cfg.baseUrl.appendingPathComponent("api/deeplink"), resolvingAgainstBaseURL: false)!
@@ -434,12 +440,30 @@ public final class LinkMe: NSObject, @unchecked Sendable {
        let data = try? JSONSerialization.data(withJSONObject: device), let json = String(data: data, encoding: .utf8) {
       request.setValue(json, forHTTPHeaderField: "x-linkme-device")
     }
-    requestPayload(request, cid: cid, clearPasteboard: clearPasteboard, completion: completion)
+    requestPayload(request, cid: cid, completion: completion)
+  }
+
+  // Keep private invitations out of subsequent initial-link and tracking reads.
+  // A retry key that belonged to a previous login must not be reused.
+  private var pendingAccounts = Set<String>()
+  private var lastWasAccount = false
+
+  private func clearAccountRecovery() {
+    if lastWasAccount { lastPayload = nil; lastWasAccount = false }
+    for reference in pendingAccounts {
+      delivered.insert(reference)
+      redemptionIDs.removeValue(forKey: reference)
+    }
+    pendingAccounts.removeAll()
   }
 
   public func setUserId(_ id: String?) {
     withState {
-      if userId != id { invalidateCurrentWork(); resetLifecycleOwner() }
+      if userId != id || (id == nil && (lastWasAccount || !pendingAccounts.isEmpty)) {
+        invalidateCurrentWork()
+        clearAccountRecovery()
+        resetLifecycleOwner()
+      }
       userId = id
     }
   }
@@ -505,7 +529,68 @@ public final class LinkMe: NSObject, @unchecked Sendable {
     #endif
   }
 
+  public func recoverInstall(method: String, reference: String, crossDevice: Bool = false, completion: @escaping (LinkPayload?) -> Void) {
+    withState {
+      let size = method == "code" ? 40 : 48
+      guard ["browser","account","code"].contains(method), reference.utf8.count == size,
+            reference.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+            let cfg = config, let app = cfg.appId, !app.isEmpty, cfg.baseUrl.scheme == "https",
+            let identifier = Bundle.main.bundleIdentifier,
+            !recovering.contains(reference), !delivered.contains(reference) else { completion(nil); return }
+      recovering.insert(reference)
+      if method == "account" { pendingAccounts.insert(reference) }
+      let expected = generation
+      let key = redemptionIDs[reference] ?? UUID().uuidString
+      redemptionIDs[reference] = key
+      var req = URLRequest(url:cfg.baseUrl.appendingPathComponent("api/install-handoff/v1"))
+      req.httpMethod = "POST"
+      req.timeoutInterval = cfg.requestTimeout ?? defaultRequestTimeout
+      setHeaders(on:&req)
+      req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+      var body: [String: Any] = ["appIdentifier": identifier, "method": method,
+                                 "reference": reference, "redemptionId": key]
+      if method == "account" && crossDevice { body["crossDevice"] = true }
+      req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+      perform(req,generation:expected) { [weak self] data,response,error in
+        guard let self, self.isCurrent(expected) else { completion(nil); return }
+        self.recovering.remove(reference)
+        guard error == nil, let data, (response as? HTTPURLResponse)?.statusCode == 200,
+          let answer = try? JSONDecoder().decode(Recovery.self,from:data),
+          answer.payload.navigationAllowed != false else { completion(nil); return }
+        self.pendingAccounts.remove(reference)
+        self.delivered.insert(reference)
+        self.redemptionIDs.removeValue(forKey:reference)
+        LinkMeInstall.shared.attach(answer.receipt,appID:app)
+        let payload = self.annotatePayload(answer.payload,isLinkMe:true)
+        self.emit(payload: payload, generation: expected, account: method == "account")
+        completion(self.isCurrent(expected) ? payload : nil)
+      }
+    }
+  }
+
+  private struct Recovery: Decodable { let receipt: String; let payload: LinkPayload }
+  private var recovering = Set<String>()
+  private var delivered = Set<String>()
+  private var redemptionIDs = [String:String]()
+
+  @objc(configureInstall:)
+  public func configureInstall(_ args:NSDictionary) -> NSNumber {
+    LinkMeInstall.configureInstall(args)
+  }
+
+  @objc(recoverInstallReference:)
+  public func recoverInstallReference(_ args:NSDictionary) -> NSNumber {
+    guard let method = args["method"] as? String, let value = args["reference"] as? String else { return false }
+    recoverInstall(method: method, reference: value, crossDevice: args["crossDevice"] as? Bool == true) { _ in }
+    return true
+  }
+
   private func resolveIncoming(_ url: URL) {
+    if url.scheme == "https", url.pathComponents.dropLast().last == "continue",
+       url.query == nil, url.fragment == nil, url.user == nil, url.password == nil {
+      recoverInstall(method:"browser", reference:url.lastPathComponent) { _ in }
+      return
+    }
     if let cid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "cid" })?.value {
       resolveCid(cid)
     } else if url.scheme == "http" || url.scheme == "https" {
@@ -624,8 +709,9 @@ public final class LinkMe: NSObject, @unchecked Sendable {
     req.setValue("application/json", forHTTPHeaderField: "Accept")
   }
 
-  private func emit(payload: LinkPayload, generation expected: UInt64) {
+  private func emit(payload: LinkPayload, generation expected: UInt64, account: Bool = false) {
     guard isCurrent(expected), payload.navigationAllowed != false else { return }
+    lastWasAccount = account
     lastPayload = payload
     for token in listenerOrder {
       guard isCurrent(expected) else { break }
@@ -713,86 +799,28 @@ public final class LinkMe: NSObject, @unchecked Sendable {
     return (json["error"] as? String) == "domain_not_found"
   }
 
-  #if canImport(UIKit)
-    private func tryReadPasteboardToken() {
-      let expected = generation
-      DispatchQueue.main.async { [weak self] in
-        self?.withState {
-          guard let self, self.isCurrent(expected), let cid = self.readPasteboardCid() else { return }
-          self.resolveCid(cid)
-        }
-      }
+  /// Older landing pages copied a URL. Never navigate to the pasted URL or
+  /// forward other text or query parameters to the server.
+  internal static func pastedCid(_ text: String, baseUrl: URL) -> String? {
+    guard text.utf8.count <= 2048 else { return nil }
+    let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefix = "linkme:cid="
+    let cid: String
+    if value.hasPrefix(prefix) {
+      cid = String(value.dropFirst(prefix.count))
+    } else {
+      guard value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+            let url = URLComponents(string: value), url.scheme?.lowercased() == "https",
+            url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+            let host = url.host?.lowercased(), !host.isEmpty,
+            host == "li-nk.me" || host.hasSuffix(".li-nk.me") || host == baseUrl.host?.lowercased(),
+            let matches = url.queryItems?.filter({ $0.name == "cid" }), matches.count == 1,
+            let id = matches.first?.value else { return nil }
+      cid = id
     }
-    
-    /// Reads a LinkMe cid from pasteboard.
-    ///
-    /// Accepts:
-    /// - `linkme:cid=<hex>`
-    /// - Any URL containing `?cid=<hex>` only when host is `li-nk.me`,
-    ///   a `*.li-nk.me` subdomain, or the configured `baseUrl` host.
-    private func readPasteboardCid() -> String? {
-      guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !raw.isEmpty
-      else { return nil }
-
-      func isValidCid(_ cid: String) -> Bool {
-        let re = try? NSRegularExpression(pattern: "^[a-fA-F0-9]{8,64}$")
-        let range = NSRange(location: 0, length: cid.utf16.count)
-        return re?.firstMatch(in: cid, options: [], range: range) != nil
-      }
-
-      if let m = raw.range(of: #"(^|\s)linkme:cid=([a-fA-F0-9]{8,64})(\s|$)"#, options: .regularExpression) {
-        let token = String(raw[m])
-        if let cidRange = token.range(of: #"[a-fA-F0-9]{8,64}"#, options: .regularExpression) {
-          let cid = String(token[cidRange])
-          return isValidCid(cid) ? cid : nil
-        }
-      }
-
-      let urlCandidate: String = {
-        if let m = raw.range(of: #"https?://\S+"#, options: .regularExpression) {
-          return String(raw[m])
-        }
-        return raw
-      }()
-
-      if let url = URL(string: urlCandidate),
-        let cid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-          .queryItems?
-          .first(where: { $0.name == "cid" })?
-          .value,
-        isValidCid(cid)
-      {
-        let host = (url.host ?? "").lowercased()
-        guard isLikelyLinkMeHost(host) else {
-          debugLog("Ignoring pasteboard cid from non-LinkMe host", extra: ["host": host])
-          return nil
-        }
-        return cid
-      }
-
-      return nil
-    }
-
-    private func isLikelyLinkMeHost(_ host: String) -> Bool {
-      guard !host.isEmpty else { return false }
-      if host == "li-nk.me" || host.hasSuffix(".li-nk.me") {
-        return true
-      }
-      if let configuredHost = config?.baseUrl.host?.lowercased(), !configuredHost.isEmpty {
-        return host == configuredHost
-      }
-      return false
-    }
-
-    private func clearPasteboardCidIfPresent(_ cid: String) {
-      let pasteboard = UIPasteboard.general
-      guard let current = pasteboard.string else { return }
-      guard current.contains(cid) else { return }
-      pasteboard.string = ""
-      debugLog("Cleared consumed pasteboard cid", extra: ["cid": cid])
-    }
-  #endif
+    guard (8...64).contains(cid.utf8.count), cid.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+    return cid
+  }
 }
 
 // MARK: - Optional native wrapper lifecycle contract
@@ -868,7 +896,7 @@ extension LinkMe {
             let timeout = lifecycleInteger(args["requestTimeoutMs"] is NSNull ? 15000 : (args["requestTimeoutMs"] ?? 15000)), timeout > 0, timeout <= 2_147_483_647 else {
         return lifecycleReply(header, error: "invalid_args") as NSDictionary
       }
-      for key in ["sendDeviceInfo", "includeVendorId", "includeAdvertisingId", "debug"] {
+      for key in ["allowInferredAttribution", "sendDeviceInfo", "includeVendorId", "includeAdvertisingId", "debug"] {
         if let value = args[key], !(value is NSNull), !(value is NSNumber && CFGetTypeID(value as! NSNumber) == CFBooleanGetTypeID()) {
           return lifecycleReply(header, error: "invalid_args") as NSDictionary
         }
@@ -877,12 +905,14 @@ extension LinkMe {
         if let value = args[key], !(value is NSNull), !(value is String) { return lifecycleReply(header, error: "invalid_args") as NSDictionary }
       }
       let config = Config(baseUrl: url, appId: args["appId"] as? String, appKey: args["appKey"] as? String,
+                          allowInferredAttribution: args["allowInferredAttribution"] as? Bool ?? false,
                           sendDeviceInfo: args["sendDeviceInfo"] as? Bool ?? true,
                           includeVendorId: args["includeVendorId"] as? Bool ?? true,
                           includeAdvertisingId: args["includeAdvertisingId"] as? Bool ?? false,
                           debug: args["debug"] as? Bool ?? false, requestTimeout: Double(timeout) / 1000)
       preparedConfig = config
       normalized.merge(["baseUrl": raw, "appId": config.appId as Any? ?? NSNull(), "appKey": config.appKey as Any? ?? NSNull(),
+                        "allowInferredAttribution": config.allowInferredAttribution,
                         "sendDeviceInfo": config.sendDeviceInfo, "includeVendorId": config.includeVendorId,
                         "includeAdvertisingId": config.includeAdvertisingId, "debug": config.debug, "requestTimeoutMs": timeout]) { _, new in new }
     case "setUserId":
@@ -929,7 +959,10 @@ extension LinkMe {
         switch action {
         case "cancelPendingRequests": invalidateCurrentWork()
         case "dispose": dispose()
-        case "setUserId": invalidateCurrentWork(); userId = identity
+        case "setUserId":
+          invalidateCurrentWork()
+          if userId != identity || identity == nil { clearAccountRecovery() }
+          userId = identity
         case "setAdvertisingConsent": invalidateCurrentWork(); advertisingConsentEnabled = consent
         case "setReady": setReady()
         case "track": track(event: args["event"] as! String, props: args["properties"] as? [String: Any])

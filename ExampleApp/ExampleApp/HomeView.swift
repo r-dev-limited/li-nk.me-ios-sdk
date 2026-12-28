@@ -4,6 +4,8 @@ import LinkMeKit
 struct HomeView: View {
     @EnvironmentObject var appState: AppState
     @State private var userId: String = ""
+    @State private var invite = ""
+    @State private var pasteStatus = ""
     
     var body: some View {
         ScrollView {
@@ -45,17 +47,18 @@ struct HomeView: View {
                         }
                     }
                     
-                    Button("Claim Deferred Link") {
-                        LinkMe.shared.claimDeferredIfAvailable { payload in
-                            DispatchQueue.main.async {
-                                appState.lastPayload = payload
-                                if let path = payload?.path {
-                                    appState.navigateToPath(path)
-                                }
-                            }
+                    Text("Copied an invite before installing?")
+                    if #available(iOS 16, *) {
+                        PasteButton(payloadType: String.self) { items in
+                            if let text = items.first { claimInvite(text) }
                         }
+                    } else {
+                        TextField("Paste invite here", text: $invite)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Open invite") { claimInvite(invite); invite = "" }
+                            .disabled(invite.isEmpty)
                     }
-                    .modifier(ButtonStyleModifier())
+                    Text(pasteStatus).font(.footnote)
                 }
                 .padding()
                 .background(Color.gray.opacity(0.1))
@@ -101,5 +104,15 @@ struct HomeView: View {
         }
         .navigationTitle("Home")
     }
+    private func claimInvite(_ text: String) {
+        pasteStatus = "Checking invite…"
+        LinkMe.shared.claimPastedLink(text) { payload in
+            DispatchQueue.main.async {
+                // The app's single listener owns navigation.
+                pasteStatus = payload == nil ? "Invite unavailable. You can open the original link again." : ""
+            }
+        }
+    }
+
 }
 
